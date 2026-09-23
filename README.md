@@ -597,7 +597,7 @@ scroll_mode = "scrolling_search"
 - Audit log captures bulk requests and responses when `[audit]` is present.
 
 ## Built With
-This project includes server UI and workflow improvements built with the help of CatGPT 5.2 codex.
+This project includes server UI and workflow improvements built with the help of CatGPT codex.
 
 The server UI uses [uPlot](https://github.com/leeoniya/uPlot) for its Canvas-based
 time-series charts. uPlot is distributed under the MIT License; its license text
