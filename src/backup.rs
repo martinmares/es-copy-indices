@@ -1,11 +1,10 @@
-use chrono::Utc;
+use crate::timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 use zstd::Encoder;
 
@@ -114,7 +113,7 @@ impl BackupChunkWriter {
     }
 
     fn start_new(&mut self) -> std::io::Result<()> {
-        let timestamp = Utc::now().format("%Y%m%d-%H%M%S-%6f");
+        let timestamp = timestamp::compact_micros_now();
         let pid = std::process::id();
         let base = format!("{:06}-{}-{}", self.counter, timestamp, pid);
         let mut attempt = 0u32;
@@ -419,22 +418,7 @@ pub fn extract_quantile_value(source: &Value, field: &str) -> Option<f64> {
 
     match value {
         Value::Number(number) => number.as_f64(),
-        Value::String(text) => {
-            if let Ok(parsed) = f64::from_str(text) {
-                Some(parsed)
-            } else if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(text) {
-                Some(parsed.timestamp_millis() as f64)
-            } else if let Ok(parsed) =
-                chrono::DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f%z")
-            {
-                Some(parsed.timestamp_millis() as f64)
-            } else if let Ok(parsed) = chrono::DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%z")
-            {
-                Some(parsed.timestamp_millis() as f64)
-            } else {
-                None
-            }
-        }
+        Value::String(text) => timestamp::parse_number_or_timestamp(text),
         _ => None,
     }
 }

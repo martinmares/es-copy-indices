@@ -3,8 +3,10 @@
 mod audit_builder;
 mod backup;
 mod conf;
+mod endpoint_auth;
 mod es_client;
 mod models;
+mod timestamp;
 mod utils;
 
 // use std::thread;
@@ -18,10 +20,8 @@ use tracing_subscriber::EnvFilter;
 // use env_logger::Env;
 // use log::{error, info, warn};
 use crate::backup::{BackupChunkWriter, BackupDoc, BackupIndexEntry, BackupMetadata};
-use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use twelf::Layer;
 
 async fn flush_restore_batch(
@@ -202,22 +202,7 @@ fn parse_restore_filter(query: &str) -> Option<RestoreFilter> {
 fn parse_range_bound(value: &serde_json::Value) -> Option<f64> {
     match value {
         serde_json::Value::Number(number) => number.as_f64(),
-        serde_json::Value::String(text) => {
-            if let Ok(parsed) = f64::from_str(text) {
-                Some(parsed)
-            } else if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(text) {
-                Some(parsed.timestamp_millis() as f64)
-            } else if let Ok(parsed) =
-                chrono::DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f%z")
-            {
-                Some(parsed.timestamp_millis() as f64)
-            } else if let Ok(parsed) = chrono::DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%z")
-            {
-                Some(parsed.timestamp_millis() as f64)
-            } else {
-                None
-            }
-        }
+        serde_json::Value::String(text) => timestamp::parse_number_or_timestamp(text),
         _ => None,
     }
 }
@@ -365,7 +350,7 @@ async fn main() {
 
     info!("Args config_path={:?}", config_path);
 
-    let config: conf::Config;
+    let mut config: conf::Config;
 
     match conf::Config::with_layers(&[Layer::Toml(config_path.clone())]) {
         Ok(value) => {
@@ -375,6 +360,10 @@ async fn main() {
             error!("Error loading config {:?}, error: {:?}", config_path, e);
             panic!("Failed to load config file with name {:?}!", config_path)
         }
+    }
+
+    if let Err(message) = config.resolve_endpoint_auth(&config_path) {
+        panic!("Invalid endpoint configuration: {message}");
     }
 
     for endpoint in config.get_endpoints() {
@@ -395,7 +384,7 @@ async fn main() {
 
     let backup_run_tag = format!(
         "{}-{:06}",
-        Utc::now().format("%Y%m%d-%H%M%S-%6f"),
+        timestamp::compact_micros_now(),
         std::process::id()
     );
     let mut backup_run_roots: HashMap<String, PathBuf> = HashMap::new();
@@ -584,7 +573,7 @@ async fn main() {
                     .collect::<Vec<_>>();
                 let primary_alias = metadata_aliases.first();
                 let mut metadata = BackupMetadata {
-                    created_at: Utc::now().to_rfc3339(),
+                    created_at: timestamp::now_rfc3339(),
                     from_endpoint: from.to_string(),
                     to_endpoint: to.to_string(),
                     index_name: index_name.to_string(),
@@ -715,7 +704,7 @@ async fn main() {
                 let entry = BackupIndexEntry {
                     name: index_name.to_string(),
                     dir: index_name.to_string(),
-                    created_at: Utc::now().to_rfc3339(),
+                    created_at: timestamp::now_rfc3339(),
                     alias_name: metadata.alias_name.clone(),
                     docs_total: metadata.docs_total,
                 };

@@ -180,11 +180,52 @@ cargo build --bin es-copy-indices-server
 ```
 
 Notes:
-- `auth` is optional. If omitted, no basic auth is used.
+- Endpoints without `auth` or `auth_file` use no basic auth.
 - `prefix` is concatenated directly (`prefix + index_name`) to match legacy index naming.
 - `keep_alive` is a per-endpoint default used when generating the final TOML for jobs.
 - `number_of_replicas` is defined in templates (see below). If a template does not set it, the server falls back to the endpoint default (0 unless specified).
-- If a username or password contains `$`, the server escapes it as `$$` in generated configs because `es-copy-indices` runs a shell-style env expansion when loading TOML.
+
+#### Elasticsearch credentials
+
+Choose one of these forms for an endpoint:
+
+```toml
+# Inline values (legacy configuration)
+auth = { username = "elastic", password = "example-password" }
+
+# Separate UTF-8 files with one value each
+auth = { username_file = "secrets/es-user", password_file = "secrets/es-password" }
+
+# Environment variable names (set in the server's environment)
+auth = { username_env_name = "NAC_ES_USERNAME", password_env_name = "NAC_ES_PASSWORD" }
+
+# One TOML file containing both credentials
+auth_file = "secrets/nac-es.toml"
+```
+
+For `auth_file`, the file contains top-level fields:
+
+```toml
+username = "elastic"
+password = "example-password"
+```
+
+Each value in `auth` can come from its own source. For example, use
+`auth = { username = "elastic", password_file = "/run/secrets/es-password" }`
+to keep only the password in a separate file. Configure exactly one username
+source and at most one password source. An endpoint with `auth_file` cannot
+also have `auth`. From each single-value file, one trailing LF or CRLF is removed
+if present. Other characters, including spaces, are preserved.
+
+Relative paths are resolved relative to the main TOML file. The server validates
+and reads credentials at startup. When a job is generated, external credentials
+remain file paths or environment variable names, including in the run export.
+File references use absolute paths. Jobs load the values at startup and inherit
+the server's environment. To run an exported job elsewhere, make the referenced
+files and variables available there, or update the references. Restart the
+server after rotating credentials so its own requests use the new values too.
+Keep credential files outside version control and readable by the server
+account. Inline credentials are still stored in the generated job TOML.
 
 HTTPS example with self-signed certs:
 ```toml
@@ -286,7 +327,9 @@ Charts:
 - Retry Failed to re-run only the failed jobs without rebuilding the run.
 - Dry run to validate pipelines without touching Elasticsearch.
 - Log filter + copy to clipboard for fast diagnostics.
-- Dry run redacts secrets in the config/env output by default; use `--no-redact-logs` to show raw values.
+- Dry run redacts secrets in the config/env output by default. Even with
+  `--no-redact-logs`, variables referenced by `username_env_name` or
+  `password_env_name` stay masked.
 
 ### Routes
 - `/` (Dashboard), plus aliases `/dashboard` and `/runs`.
@@ -354,7 +397,8 @@ the environment variables documented below.
 - `--alias-suffix SUFFIX`: adds `-SUFFIX` to alias name.
 - `--alias-remove-if-exists`: if set, alias removal is enabled (default false).
 - `--audit`: if set, audit logging is enabled (default false).
-- `--no-redact-logs`: disable redaction in dry-run config/env output (default redacts secrets).
+- `--no-redact-logs`: show raw dry-run config and environment values while
+  still masking explicitly referenced credential variables.
 - `--timestamp STRING`: override timestamp used in `name_of_copy`.
 - `--root-certificates DIR`: PEM directory for HTTPS (alias: `--ca-path`).
 - `--insecure`: disable TLS verify for percentile queries and generated jobs (useful with self-signed or non-compliant certs).
@@ -488,9 +532,12 @@ enabled = true
 - `url` (string, required unless `backup_dir` is set): Elasticsearch base URL.
 - `backup_dir` (string, optional): Local backup root directory (enables backup/restore mode).
 - `timeout` (number, optional, default 90): HTTP timeout in seconds.
-- `basic_auth` (object, optional):
-  - `username` (string, required)
-  - `password` (string, optional)
+- `basic_auth` (object, optional). Uses the same credential fields as server
+  `auth`. Select one of `username`, `username_file`, or `username_env_name`,
+  and at most one of `password`, `password_file`, or `password_env_name`.
+- `auth_file` (string, optional). Path to a TOML file with `username` and
+  `password`. Use either `basic_auth` or `auth_file`. Relative credential file
+  paths in standalone CLI configs are relative to the file passed to `--config`.
 - `root_certificates` (string, optional): Directory with PEM files to trust.
 - `insecure` (bool, optional, default false): Disable TLS verification for this endpoint.
 

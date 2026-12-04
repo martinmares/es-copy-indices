@@ -1,4 +1,5 @@
-use serde_with::{DisplayFromStr, PickFirst, serde_as};
+use crate::endpoint_auth::{self, AuthConfig, Credentials};
+use std::path::Path;
 use twelf::config;
 use twelf::reexports::serde::{Deserialize, Serialize};
 
@@ -16,7 +17,11 @@ pub struct Endpoint {
     #[serde(default)]
     url: String,
     #[serde(default)]
-    basic_auth: Option<BasicAuth>,
+    basic_auth: Option<AuthConfig>,
+    #[serde(default)]
+    auth_file: Option<String>,
+    #[serde(skip)]
+    credentials: Option<Credentials>,
     #[serde(default)]
     root_certificates: Option<String>,
     #[serde(default)]
@@ -32,13 +37,6 @@ pub struct Audit {
     file_name: String,
     #[serde(default)]
     enabled: bool,
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct BasicAuth {
-    username: String,
-    #[serde(default)]
-    password: Option<String>,
 }
 
 fn default_shards() -> u64 {
@@ -73,12 +71,11 @@ pub enum ScrollMode {
     Auto,
 }
 
-#[serde_as]
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Index {
     from: String,
     to: String,
-    #[serde_as(as = "PickFirst<(_, DisplayFromStr)>")]
+    #[serde(deserialize_with = "number_or_string")]
     buffer_size: u64,
     #[serde(default = "default_keep_alive")]
     keep_alive: String,
@@ -105,13 +102,27 @@ pub struct Index {
     #[serde(default)]
     aliases: Vec<Alias>,
     #[serde(default = "default_shards")]
-    #[serde_as(as = "PickFirst<(_, DisplayFromStr)>")]
+    #[serde(deserialize_with = "number_or_string")]
     number_of_shards: u64,
     #[serde(default = "default_replicas")]
-    #[serde_as(as = "PickFirst<(_, DisplayFromStr)>")]
+    #[serde(deserialize_with = "number_or_string")]
     number_of_replicas: u64,
     copy_mapping: bool,
     copy_content: bool,
+}
+
+fn number_or_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Number {
+        Integer(u64),
+        Text(String),
+    }
+
+    match Number::deserialize(deserializer)? {
+        Number::Integer(value) => Ok(value),
+        Number::Text(value) => value.parse().map_err(serde::de::Error::custom),
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -153,6 +164,25 @@ impl Default for Custom {
 }
 
 impl Config {
+    pub(crate) fn resolve_endpoint_auth(&mut self, config_path: &Path) -> Result<(), String> {
+        for endpoint in &mut self.endpoints {
+            endpoint.credentials = endpoint_auth::resolve(
+                endpoint.basic_auth.as_ref(),
+                endpoint.auth_file.as_deref(),
+                config_path,
+            )
+            .map_err(|err| format!("endpoint {:?}: {err}", endpoint.name))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn credential_env_names(&self) -> impl Iterator<Item = &str> {
+        self.endpoints
+            .iter()
+            .filter_map(|endpoint| endpoint.basic_auth.as_ref())
+            .flat_map(AuthConfig::env_names)
+    }
+
     pub fn get_indices(&self) -> &Vec<Index> {
         &self.indices
     }
@@ -161,15 +191,6 @@ impl Config {
     }
     pub fn get_audit(&self) -> &Option<Audit> {
         &self.audit
-    }
-}
-
-impl BasicAuth {
-    pub fn get_username(&self) -> &String {
-        &self.username
-    }
-    pub fn get_password(&self) -> &Option<String> {
-        &self.password
     }
 }
 
@@ -193,28 +214,20 @@ impl Endpoint {
         self.backup_dir.is_some()
     }
     pub fn is_basic_auth(&self) -> bool {
-        let mut result = false;
-        if let Some(basic_auth) = &self.basic_auth {
-            if let Some(_) = basic_auth.get_password() {
-                result = true;
-            }
-        }
-        result
+        self.credentials
+            .as_ref()
+            .is_some_and(|auth| auth.password.is_some())
     }
     pub fn get_username(&self) -> String {
-        if let Some(basic_auth) = &self.basic_auth {
-            let username = basic_auth.get_username();
-            username.clone()
-        } else {
-            String::default()
-        }
+        self.credentials
+            .as_ref()
+            .map(|auth| auth.username.clone())
+            .unwrap_or_default()
     }
     pub fn get_password(&self) -> Option<String> {
-        if let Some(basic_auth) = &self.basic_auth {
-            let password = basic_auth.get_password();
-            return password.clone();
-        }
-        None
+        self.credentials
+            .as_ref()
+            .and_then(|auth| auth.password.clone())
     }
     pub fn get_timeout(&self) -> &u64 {
         &self.timeout

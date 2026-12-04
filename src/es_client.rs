@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 // use std::time::Duration;
-// use chrono::{DateTime, Utc};
-use chrono::Utc;
+use crate::timestamp;
 use std::vec;
 
 use logging_timer::time;
@@ -1042,7 +1041,7 @@ impl EsClient {
         text: &str,
     ) {
         if let Some(audit) = audit_builder {
-            let now = Utc::now().to_rfc3339();
+            let now = timestamp::now_rfc3339();
             let _ = audit
                 .append_to_file(format!("[{}] {} ({})\n\n", now, &title, status).as_str())
                 .await;

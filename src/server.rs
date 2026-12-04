@@ -1,6 +1,8 @@
 use crate::backup;
+use crate::endpoint_auth::{self, AuthConfig as EndpointAuthConfig, Credentials};
 use crate::server_auth;
 use crate::server_static;
+use crate::timestamp;
 use askama::Template;
 use axum::Json;
 use axum::Router;
@@ -10,7 +12,6 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::{Html, IntoResponse, Redirect, Sse};
 use axum::routing::{get, post};
-use chrono::TimeZone;
 use clap::ArgAction;
 use clap::Parser;
 #[cfg(unix)]
@@ -28,6 +29,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use sysinfo::{Pid, ProcessesToUpdate, System};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Mutex, Notify, RwLock, broadcast};
@@ -450,13 +453,6 @@ enum LogStream {
     Stderr,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-struct EndpointAuth {
-    username: String,
-    #[serde(default)]
-    password: Option<String>,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct EndpointFile {
     name: String,
@@ -466,7 +462,8 @@ struct EndpointFile {
     number_of_replicas: u64,
     keep_alive: String,
     #[serde(default)]
-    auth: Option<EndpointAuth>,
+    auth: Option<EndpointAuthConfig>,
+    auth_file: Option<String>,
     #[serde(default)]
     backup_dir: Option<String>,
     #[serde(default)]
@@ -494,7 +491,9 @@ struct EndpointConfig {
     prefix: String,
     number_of_replicas: u64,
     keep_alive: String,
-    auth: Option<EndpointAuth>,
+    auth: Option<Credentials>,
+    auth_config: Option<EndpointAuthConfig>,
+    auth_file: Option<String>,
     backup_dir: Option<String>,
     tenants: Vec<String>,
 }
@@ -655,16 +654,11 @@ struct OutputEndpoint {
     #[serde(skip_serializing_if = "Option::is_none")]
     insecure: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    basic_auth: Option<OutputBasicAuth>,
+    basic_auth: Option<EndpointAuthConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     backup_dir: Option<String>,
-}
-
-#[derive(Serialize)]
-struct OutputBasicAuth {
-    username: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    password: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1770,6 +1764,8 @@ fn backup_endpoint_config(backup_dir: &str) -> EndpointConfig {
         number_of_replicas: 0,
         keep_alive: "10m".to_string(),
         auth: None,
+        auth_config: None,
+        auth_file: None,
         backup_dir: Some(backup_dir.to_string()),
         tenants: Vec::new(),
     }
@@ -2964,7 +2960,7 @@ async fn run_configs_list(
             let modified = metadata
                 .modified()
                 .ok()
-                .map(|time| chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339());
+                .and_then(|time| OffsetDateTime::from(time).format(&Rfc3339).ok());
             entries.push(RunConfigEntry {
                 name: name.to_string(),
                 size_bytes: metadata.len(),
@@ -4113,6 +4109,19 @@ async fn run_dry_job(
         )
         .await;
     }
+    // Include credentials referenced by a manually edited or previously generated job.
+    let job_config = crate::conf::Config::with_layers(&[twelf::Layer::Toml(config_path)]).ok();
+    let credential_env_names: Vec<_> = state
+        .endpoints
+        .iter()
+        .filter_map(|endpoint| endpoint.auth_config.as_ref())
+        .flat_map(EndpointAuthConfig::env_names)
+        .chain(
+            job_config
+                .iter()
+                .flat_map(crate::conf::Config::credential_env_names),
+        )
+        .collect();
     let mut env_vars = std::env::vars().collect::<Vec<_>>();
     env_vars.sort_by(|a, b| a.0.cmp(&b.0));
     let _ = append_log_line(
@@ -4125,7 +4134,14 @@ async fn run_dry_job(
     )
     .await;
     for (key, value) in env_vars {
-        let value = redact_env_value(&key, &value, state.redact_logs);
+        let value = if credential_env_names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&key))
+        {
+            REDACTED_VALUE.to_string()
+        } else {
+            redact_env_value(&key, &value, state.redact_logs)
+        };
         let _ = append_log_line(
             &state,
             &run_id,
@@ -4393,7 +4409,7 @@ fn start_metrics_sampler(
             };
 
             let sample = MetricsSample {
-                ts: chrono::Utc::now().timestamp(),
+                ts: OffsetDateTime::now_utc().unix_timestamp(),
                 server_pid,
                 host_cpu,
                 host_mem_used_bytes: host_mem_used,
@@ -5445,7 +5461,7 @@ fn load_main_config(path: &PathBuf) -> MainConfigBundle {
         .endpoints
         .into_iter()
         .enumerate()
-        .map(|(idx, endpoint)| {
+        .map(|(idx, mut endpoint)| {
             let base = slugify(&endpoint.name);
             let counter = used.entry(base.clone()).or_insert(0usize);
             let id = if *counter == 0 {
@@ -5466,6 +5482,29 @@ fn load_main_config(path: &PathBuf) -> MainConfigBundle {
                     endpoint.name, path
                 );
             }
+            let auth =
+                endpoint_auth::resolve(endpoint.auth.as_ref(), endpoint.auth_file.as_deref(), path)
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "Invalid auth for endpoint {:?} in {path:?}: {err}",
+                            endpoint.name
+                        )
+                    });
+            let absolute_file = |file: &mut Option<String>| {
+                if let Some(value) = file {
+                    *value = endpoint_auth::absolute_file(path, value).unwrap_or_else(|err| {
+                        panic!(
+                            "Invalid auth for endpoint {:?} in {path:?}: {err}",
+                            endpoint.name
+                        )
+                    });
+                }
+            };
+            absolute_file(&mut endpoint.auth_file);
+            if let Some(auth_config) = &mut endpoint.auth {
+                absolute_file(&mut auth_config.username_file);
+                absolute_file(&mut auth_config.password_file);
+            }
             EndpointConfig {
                 id: if id.is_empty() {
                     format!("endpoint-{}", idx + 1)
@@ -5477,7 +5516,9 @@ fn load_main_config(path: &PathBuf) -> MainConfigBundle {
                 prefix: endpoint.prefix,
                 number_of_replicas: endpoint.number_of_replicas,
                 keep_alive: endpoint.keep_alive,
-                auth: endpoint.auth,
+                auth,
+                auth_config: endpoint.auth,
+                auth_file: endpoint.auth_file,
                 backup_dir: endpoint.backup_dir,
                 tenants,
             }
@@ -5675,9 +5716,8 @@ async fn metrics_samples_json(state: &AppState) -> String {
 fn build_run_id() -> String {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let now = chrono::Utc::now();
     let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
-    format!("{}-{:04}", now.format("%Y%m%d-%H%M%S"), counter)
+    format!("{}-{:04}", timestamp::compact_now(), counter)
 }
 
 fn unique_run_id(runs_dir: &PathBuf) -> String {
@@ -5691,11 +5731,11 @@ fn unique_run_id(runs_dir: &PathBuf) -> String {
 }
 
 fn now_string() -> String {
-    chrono::Utc::now().to_rfc3339()
+    timestamp::now_rfc3339()
 }
 
 fn file_timestamp() -> String {
-    chrono::Utc::now().format("%Y%m%d-%H%M%S-%f").to_string()
+    timestamp::compact_nanos_now()
 }
 
 fn estimate_eta_label(
@@ -5707,11 +5747,8 @@ fn estimate_eta_label(
     if progress <= 0.0 || progress >= 100.0 {
         return None;
     }
-    let parsed = chrono::DateTime::parse_from_rfc3339(started_at).ok()?;
-    let started = parsed.with_timezone(&chrono::Utc);
-    let elapsed = chrono::Utc::now()
-        .signed_duration_since(started)
-        .num_seconds();
+    let started = OffsetDateTime::parse(started_at, &Rfc3339).ok()?;
+    let elapsed = (OffsetDateTime::now_utc() - started).whole_seconds();
     if elapsed <= 0 {
         return None;
     }
@@ -6186,10 +6223,9 @@ fn quantile_value_to_string(value: f64) -> Option<String> {
     }
     let millis = value.round() as i64;
     Some(
-        chrono::Utc
-            .timestamp_millis_opt(millis)
-            .single()
-            .map(|dt| dt.to_rfc3339())
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
+            .ok()
+            .and_then(|dt| dt.format(&Rfc3339).ok())
             .unwrap_or_else(|| millis.to_string()),
     )
 }
@@ -6252,6 +6288,24 @@ fn escape_shell_value(value: &str) -> String {
     value.replace('$', "$$")
 }
 
+fn job_basic_auth(config: &EndpointAuthConfig) -> EndpointAuthConfig {
+    let mut config = config.clone();
+    for value in [
+        &mut config.username,
+        &mut config.password,
+        &mut config.username_file,
+        &mut config.password_file,
+        &mut config.username_env_name,
+        &mut config.password_env_name,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        *value = escape_shell_value(value);
+    }
+    config
+}
+
 fn build_output_config(
     state: &AppState,
     job: &JobPlan,
@@ -6264,7 +6318,7 @@ fn build_output_config(
     let timestamp = state
         .timestamp
         .clone()
-        .unwrap_or_else(|| chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string());
+        .unwrap_or_else(timestamp::compact_now);
     let number_of_shards = job.index.number_of_shards.unwrap_or(1).max(1);
     let number_of_replicas = job
         .index
@@ -6370,43 +6424,18 @@ fn build_output_config(
         )
     });
 
+    let output_endpoint = |name: &str, endpoint: &EndpointConfig| OutputEndpoint {
+        name: name.to_string(),
+        url: endpoint.backup_dir.is_none().then(|| endpoint.url.clone()),
+        root_certificates: state.ca_path().map(|p| p.to_string_lossy().to_string()),
+        insecure: state.insecure.then_some(true),
+        basic_auth: endpoint.auth_config.as_ref().map(job_basic_auth),
+        auth_file: endpoint.auth_file.as_deref().map(escape_shell_value),
+        backup_dir: endpoint.backup_dir.clone(),
+    };
     let endpoints = vec![
-        OutputEndpoint {
-            name: "es-source".to_string(),
-            url: if src_endpoint.backup_dir.is_some() {
-                None
-            } else {
-                Some(src_endpoint.url.clone())
-            },
-            root_certificates: state.ca_path().map(|p| p.to_string_lossy().to_string()),
-            insecure: if state.insecure { Some(true) } else { None },
-            basic_auth: src_endpoint.auth.as_ref().map(|auth| OutputBasicAuth {
-                username: escape_shell_value(&auth.username),
-                password: auth
-                    .password
-                    .as_ref()
-                    .map(|value| escape_shell_value(value)),
-            }),
-            backup_dir: src_endpoint.backup_dir.clone(),
-        },
-        OutputEndpoint {
-            name: "es-destination".to_string(),
-            url: if dst_endpoint.backup_dir.is_some() {
-                None
-            } else {
-                Some(dst_endpoint.url.clone())
-            },
-            root_certificates: state.ca_path().map(|p| p.to_string_lossy().to_string()),
-            insecure: if state.insecure { Some(true) } else { None },
-            basic_auth: dst_endpoint.auth.as_ref().map(|auth| OutputBasicAuth {
-                username: escape_shell_value(&auth.username),
-                password: auth
-                    .password
-                    .as_ref()
-                    .map(|value| escape_shell_value(value)),
-            }),
-            backup_dir: dst_endpoint.backup_dir.clone(),
-        },
+        output_endpoint("es-source", src_endpoint),
+        output_endpoint("es-destination", dst_endpoint),
     ];
 
     let alias_remove_if_exists = job
