@@ -1,6 +1,7 @@
 set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 
 linux_target := "x86_64-unknown-linux-musl"
+linux_arm64_target := "aarch64-unknown-linux-musl"
 macos_target := "aarch64-apple-darwin"
 windows_target := "x86_64-pc-windows-gnu"
 
@@ -40,10 +41,13 @@ assets-check:
 build-linux: assets-check
     cargo zigbuild --release --target {{ linux_target }}
 
+build-linux-arm64: assets-check
+    cargo zigbuild --release --target {{ linux_arm64_target }}
+
 build-macos: assets-check
     cargo build --release --target {{ macos_target }}
 
 build-windows: assets-check
     cargo build --release --target {{ windows_target }}
 
-build-all: build-linux build-macos build-windows
+build-all: build-linux build-linux-arm64 build-macos build-windows

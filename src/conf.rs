@@ -109,6 +109,62 @@ pub struct Index {
     number_of_replicas: u64,
     copy_mapping: bool,
     copy_content: bool,
+    #[serde(default)]
+    existing_index_copy: Option<ExistingIndexCopy>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct ExistingIndexCopy {
+    pub(crate) source_uuid: String,
+    pub(crate) destination_uuid: String,
+    pub(crate) require_routing: bool,
+}
+
+pub(crate) fn is_concrete_index_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['-', '_', '+'])
+        && !matches!(name, "." | "..")
+        && name.len() <= 255
+        && name.chars().all(|c| {
+            !c.is_control()
+                && !c.is_whitespace()
+                && !c.is_uppercase()
+                && !r#"\/*?"<>|,#:%[]{}"#.contains(c)
+        })
+}
+
+pub(crate) fn matches_index_uuid(settings: &serde_json::Value, index: &str, uuid: &str) -> bool {
+    !uuid.is_empty()
+        && settings
+            .get(index)
+            .and_then(|value| value.pointer("/settings/index/uuid"))
+            .and_then(serde_json::Value::as_str)
+            == Some(uuid)
+}
+
+pub(crate) fn validate_content_destination_settings(
+    settings: &serde_json::Value,
+    name: &str,
+) -> Result<(), String> {
+    let index = &settings[name]["settings"]["index"];
+    if ["write", "read_only", "read_only_allow_delete"]
+        .iter()
+        .any(|key| {
+            let value = &index["blocks"][key];
+            value.as_bool() == Some(true) || value.as_str() == Some("true")
+        })
+    {
+        return Err(format!("target index '{name}' is write-blocked"));
+    }
+    if index["final_pipeline"]
+        .as_str()
+        .is_some_and(|value| !matches!(value, "" | "_none"))
+    {
+        return Err(format!(
+            "target index '{name}' has a final ingest pipeline that cannot be bypassed"
+        ));
+    }
+    Ok(())
 }
 
 fn number_or_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
@@ -244,6 +300,31 @@ impl Audit {
 }
 
 impl Index {
+    pub(crate) fn existing_index_copy(&self) -> Option<&ExistingIndexCopy> {
+        self.existing_index_copy.as_ref()
+    }
+
+    pub(crate) fn validate_existing_index_copy(&self) -> Result<(), String> {
+        let destination = self.name_of_copy.as_deref().unwrap_or_default();
+        if !is_concrete_index_name(&self.name) || !is_concrete_index_name(destination) {
+            return Err(
+                "content-only copy requires concrete source and destination index names".into(),
+            );
+        }
+        if !self.copy_content
+            || self.copy_mapping
+            || self.delete_if_exists
+            || self.multiple
+            || self.alias.is_some()
+            || !self.aliases.is_empty()
+            || self.is_custom_mapping()
+            || self.get_custom_doc_type().is_some()
+            || self.buffer_size == 0
+        {
+            return Err("content-only copy requires a positive buffer size and does not allow mapping, deletion, alias changes, wildcards or document types".into());
+        }
+        Ok(())
+    }
     pub fn get_from(&self) -> &String {
         &self.from
     }

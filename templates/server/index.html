@@ -134,7 +134,7 @@
         <div class="dashboard-action-groups">
           <div class="dashboard-action-group">
             <div class="dashboard-action-label">Copy Run</div>
-            <div class="dashboard-action-buttons">
+            <div class="dashboard-action-buttons flex-wrap">
               <button class="btn btn-primary" id="openClassicRun" type="button"
                       aria-label="Create run" data-min-role="editor">
                 <i class="ti ti-plus me-1"></i>Create
@@ -143,6 +143,9 @@
                       aria-label="Create run with Wizard" data-min-role="editor">
                 <i class="ti ti-wand me-1"></i>Wizard
               </button>
+              <a class="btn btn-outline-primary" href="{{ base_path }}/wizard/content" data-min-role="editor">
+                <i class="ti ti-files me-1" aria-hidden="true"></i>Content only
+              </a>
             </div>
           </div>
           <div class="dashboard-action-group">
@@ -3034,7 +3037,9 @@
           ? `<span class="badge bg-teal text-white ms-2">backup</span>`
           : run.run_mode === "restore"
             ? `<span class="badge bg-indigo text-white ms-2">restore</span>`
-            : "";
+            : run.run_mode === "content"
+              ? `<span class="badge bg-blue text-white ms-2">content only</span>`
+              : "";
         const stopButton = run.jobs_running > 0
           ? `<button class="btn btn-outline-warning btn-sm mt-2 js-stop-run" data-run-id="${run.id}" data-min-role="editor">Stop all jobs</button>`
           : "";

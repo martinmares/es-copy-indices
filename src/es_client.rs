@@ -16,6 +16,9 @@ use tracing::{debug, error, info, warn};
 
 use reqwest::{Client, RequestBuilder};
 
+#[path = "content_copy.rs"]
+mod content_copy;
+
 const BULK_OPER_INDEX: &str = "index";
 const BULK_OPER_CREATE: &str = "create";
 const DEFAULT_DOC_TYPE: &str = "_doc"; // ! from elastic version_major=7 is "_doc" default type!

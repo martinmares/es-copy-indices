@@ -23,12 +23,13 @@ cargo build --release
 Cross-platform release builds are available through `just`:
 
 ```bash
-just build-macos    # aarch64-apple-darwin
-just build-linux    # x86_64-unknown-linux-musl via cargo-zigbuild
-just build-windows  # x86_64-pc-windows-gnu
+just build-macos        # aarch64-apple-darwin
+just build-linux        # x86_64-unknown-linux-musl via cargo-zigbuild
+just build-linux-arm64  # aarch64-unknown-linux-musl via cargo-zigbuild
+just build-windows      # x86_64-pc-windows-gnu
 ```
 
-`just build-all` builds all three targets. The Linux recipe requires `zig` and
+`just build-all` builds all four targets. The Linux recipes require `zig` and
 `cargo-zigbuild`; the relevant Rust targets and cross-linkers must be installed.
 
 ## Integration Test (Docker)
@@ -217,9 +218,16 @@ source and at most one password source. An endpoint with `auth_file` cannot
 also have `auth`. From each single-value file, one trailing LF or CRLF is removed
 if present. Other characters, including spaces, are preserved.
 
-Relative paths are resolved relative to the main TOML file. The server validates
-and reads credentials at startup. When a job is generated, external credentials
-remain file paths or environment variable names, including in the run export.
+In the server's main TOML file, paths such as `secrets/es-user` or
+`.secrets/es-user` are relative to the working directory from which the
+server starts. Use `./secrets/es-user` or `../secrets/es-user` to resolve
+relative to the main TOML file's directory. Absolute paths are unchanged.
+If an existing config relied on a bare path relative to the TOML file, prefix
+that path with `./`.
+
+The server validates and reads credentials at startup. When a job is generated,
+external credentials remain file paths or environment variable names, including
+in the run export.
 File references use absolute paths. Jobs load the values at startup and inherit
 the server's environment. To run an exported job elsewhere, make the referenced
 files and variables available there, or update the references. Restart the
@@ -331,10 +339,38 @@ Charts:
   `--no-redact-logs`, variables referenced by `username_env_name` or
   `password_env_name` stay masked.
 
+### Copy content into existing indices
+
+Open **Content only** in the dashboard's **Copy Run** group, or **Copy content**
+from a previous Copy run to use its recorded pairs as matching hints. Both
+endpoints must have a configured index prefix and share a tenant.
+
+Compare the endpoints, select concrete source and destination pairs, and create
+a run. The matrix suggests pairs behind a shared alias using run history, exact
+names or matching index generations. Empty matches can be selected in bulk.
+Other pairs can be entered manually, and a populated destination needs explicit
+confirmation. Run creation validates the destination count and the UUIDs of both
+indices. Each job checks the expected UUIDs again before copying.
+
+Jobs use Bulk `create` with the original document ID and Elasticsearch routing.
+Version conflicts leave existing documents in place and appear separately in
+the job log. Other Bulk item failures fail the job. The runner issues no index,
+mapping, settings or alias management operations in this mode. It bypasses the
+default ingest pipeline and rejects a destination with a final pipeline. For
+production, a destination account with `create_doc` plus the read privileges
+needed for preview is sufficient. Exclude `auto_configure` and index-creation
+privileges to prevent automatic index creation or mapping updates.
+
+Optional date splits create jobs for the date ranges and for documents without
+a date. All jobs in the split write to the same selected destination. A source
+with active writes should be quiesced if the count must represent a fixed
+migration snapshot across separate split jobs.
+
 ### Routes
 - `/` (Dashboard), plus aliases `/dashboard` and `/runs`.
 - `/runs/<id>` Run detail page (per-stage job tables).
 - `/runs/<id>/jobs/<job_id>` Job logs (breadcrumbs + live status/progress).
+- `/wizard/content` Compare index pairs and create a content-only run (Editor).
 - `/jobs` Global job list with filters.
 - `/status` Host/process metrics and charts.
 - `/config` Read-only view of main config and templates.

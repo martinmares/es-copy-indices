@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Component, Path};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct AuthConfig {
@@ -65,13 +65,51 @@ impl AuthConfig {
     }
 }
 
-pub(crate) fn absolute_file(config_path: &Path, file: &str) -> Result<String, String> {
-    let path = file_path(config_path, file);
+/// Resolve server credential paths before forwarding them to jobs with a different working directory.
+pub(crate) fn absolute_server_file(config_path: &Path, file: &str) -> Result<String, String> {
+    let file = Path::new(file);
+    let path = match file.components().next() {
+        Some(Component::CurDir | Component::ParentDir) => config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(file),
+        _ => file.to_path_buf(),
+    };
     std::path::absolute(&path)
         .map_err(|err| format!("cannot make {path:?} absolute: {err}"))?
         .into_os_string()
         .into_string()
         .map_err(|path| format!("credential file path {path:?} is not valid UTF-8"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_credential_paths_use_cwd_unless_explicitly_config_relative() {
+        let config = Path::new("conf").join("main.toml");
+        for (input, relative) in [
+            (".secrets/test.user", ".secrets/test.user"),
+            ("./.secrets/test.user", "conf/.secrets/test.user"),
+            ("../.secrets/test.user", "conf/../.secrets/test.user"),
+        ] {
+            let actual = absolute_server_file(&config, input).unwrap();
+            assert_eq!(Path::new(&actual), std::path::absolute(relative).unwrap());
+        }
+        let absolute = std::path::absolute("other/test.user").unwrap();
+        let actual = absolute_server_file(&config, absolute.to_str().unwrap()).unwrap();
+        assert_eq!(Path::new(&actual), absolute);
+    }
+
+    #[test]
+    fn standalone_credential_paths_still_use_the_config_directory() {
+        let config = Path::new("conf").join("job.toml");
+        assert_eq!(
+            file_path(&config, ".secrets/test.user"),
+            Path::new("conf/.secrets/test.user")
+        );
+    }
 }
 
 fn file_path(config_path: &Path, file: &str) -> std::path::PathBuf {

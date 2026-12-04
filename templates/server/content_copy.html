@@ -1,0 +1,493 @@
+{% extends "server/layout.html" %}
+
+{% block title %}Copy content · ES Copy Runner{% endblock %}
+
+{% block header %}
+  <div class="page-header d-print-none">
+    <div class="page-pretitle">Copy Wizard</div>
+    <h2 class="page-title">Copy content into existing indices</h2>
+    <p class="text-secondary mt-2">Copy missing documents while keeping existing documents. The run does not manage aliases or index configuration.</p>
+  </div>
+{% endblock %}
+
+{% block content %}
+  <div class="card" id="content-wizard" data-base="{{ base_path }}" data-from-run="{{ from_run }}">
+    <form class="card-body row g-3 align-items-end" id="content-endpoints">
+      <div class="col-md">
+        <label class="form-label" for="content-source">Source endpoint</label>
+        <select class="form-select" id="content-source" required>
+          <option value="">Select…</option>
+          {% for endpoint in endpoints %}
+            <option value="{{ endpoint.id }}" {% if endpoint.id == source %}selected{% endif %}>{{ endpoint.name }} ({{ endpoint.prefix }})</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="col-md">
+        <label class="form-label" for="content-destination">Destination endpoint</label>
+        <select class="form-select" id="content-destination" required>
+          <option value="">Select…</option>
+          {% for endpoint in endpoints %}
+            <option value="{{ endpoint.id }}" {% if endpoint.id == destination %}selected{% endif %}>{{ endpoint.name }} ({{ endpoint.prefix }})</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="col-auto"><button type="submit" class="btn btn-primary" id="content-preview">Compare indices</button></div>
+      {% if !from_run.is_empty() %}
+        <div class="col-12 text-secondary" id="content-prior">Using pairs from run <a href="{{ base_path }}/runs/{{ from_run }}">{{ from_run }}</a> where available.</div>
+      {% endif %}
+    </form>
+    <div id="content-error" class="alert alert-danger mx-3 d-none" role="alert"></div>
+    <div id="content-results" class="d-none">
+      <div class="card-body border-top d-flex flex-wrap gap-2 align-items-center">
+        <button type="button" class="btn btn-outline-primary" id="content-select-empty">Select matched empty targets</button>
+        <button type="button" class="btn btn-outline-secondary" id="content-clear">Clear selection</button>
+        <input type="search" class="form-control w-auto" id="content-filter" aria-label="Filter indices" placeholder="Filter indices or aliases">
+        <select class="form-select w-auto mw-100" id="content-alias-filter" aria-label="Source alias group">
+          <option value="all">All indices</option>
+          <option value="with">With alias</option>
+          <option value="without">Without alias</option>
+          <optgroup label="Alias groups (source → destination)" id="content-alias-options"></optgroup>
+        </select>
+        <label class="form-check mb-0"><input type="checkbox" class="form-check-input" id="content-selected-only">Review selected</label>
+        <span class="text-secondary ms-auto" id="content-selection" aria-live="polite"></span>
+      </div>
+      <div class="card-body border-top py-2 d-none" id="content-alias-summary" aria-live="polite"></div>
+      <div class="card-body pt-0">
+        <div class="d-flex flex-wrap gap-2 align-items-center">
+          <button type="button" class="btn btn-outline-secondary btn-sm" id="content-add-rule">Add regex rule</button>
+          <button type="button" class="btn btn-outline-secondary btn-sm d-none" id="content-restore-hidden">Restore hidden rows</button>
+          <span class="small text-secondary" id="content-filter-summary" aria-live="polite"></span>
+        </div>
+        <div class="d-none mt-2" id="content-rules-panel">
+          <p class="form-hint mb-2">Rules match source index names. Include rules match any pattern; an Exclude match always hides the row.</p>
+          <div class="d-flex flex-column gap-2" id="content-rules"></div>
+        </div>
+      </div>
+      <div class="table-responsive">
+        <table class="table table-vcenter card-table">
+          <thead><tr><th class="w-1">Copy</th><th>Source index</th><th>Destination index</th><th>Match / split</th><th class="w-1"><span class="visually-hidden">Actions</span></th></tr></thead>
+          <tbody id="content-rows"></tbody>
+          <tbody><tr id="content-no-matches" class="d-none"><td colspan="5" class="text-center text-secondary">No indices to show.</td></tr></tbody>
+        </table>
+      </div>
+      <div class="card-footer d-flex gap-3 justify-content-end align-items-center">
+        <label class="form-check mb-0"><input type="checkbox" class="form-check-input" id="content-dry-run">Dry run</label>
+        <button class="btn btn-primary" type="button" id="content-create" disabled>Create run</button>
+      </div>
+    </div>
+  </div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(() => {
+  const $ = (id) => document.getElementById(`content-${id}`);
+  const wizard = $("wizard");
+  const base = wizard.dataset.base;
+  let fromRun = wizard.dataset.fromRun;
+  let previewVersion = 0;
+  let rows = [];
+  const hiddenRows = new Set();
+  let aliasGroups = new Map();
+  let destinations = new Map();
+  let busy = false;
+  const counts = new Intl.NumberFormat();
+  const count = (value) => value == null ? "unknown count" : `${counts.format(value)} docs`;
+  const node = (tag, cls, text = "") => {
+    const el = document.createElement(tag);
+    el.className = cls;
+    el.textContent = text;
+    return el;
+  };
+  const option = (value, label) => new Option(label, value);
+  const showError = (message) => {
+    $("error").textContent = message;
+    $("error").classList.toggle("d-none", !message);
+  };
+  const selection = () => ({
+    src_endpoint_id: $("source").value,
+    dst_endpoint_id: $("destination").value,
+    ...(fromRun ? { from_run: fromRun } : {}),
+  });
+  const aliasLabel = (aliases) => Object.entries(aliases).map(([name, meta]) => {
+    const role = meta.is_write_index === true ? "write" : meta.is_write_index === false ? "read only" :
+      meta.implicit_write ? "implicit write" : "no write designation";
+    return `${name} (${role})`;
+  }).join(", ");
+  function showAliasGroup(group) {
+    const summary = $("alias-summary");
+    summary.classList.toggle("d-none", !group);
+    if (!group) {
+      summary.replaceChildren();
+      return;
+    }
+    const aliasName = group.source === group.destination ? group.source : `${group.source} → ${group.destination}`;
+    const writes = [
+      `Source write: ${group.source_write ?? "none in scope"}`,
+      `Destination write: ${group.destination_write ?? "none in scope"}`,
+    ];
+    summary.replaceChildren(
+      node("strong", "text-break", aliasName),
+      node("span", "badge bg-secondary-lt ms-2", `${group.source_members} → ${group.destination_members} indices in scope`),
+      ...writes.map((label) => node("div", "small text-secondary text-break", label)),
+    );
+  }
+  const updateSelection = () => {
+    const selected = rows.filter((row) => row.checked.checked);
+    const hidden = selected.filter((row) => row.tableRow.classList.contains("d-none")).length;
+    $("selection").textContent = `${selected.length} selected${hidden ? ` (${hidden} hidden)` : ""}`;
+    $("create").disabled = busy || !selected.length;
+  };
+  function applyFilters() {
+    const term = $("filter").value.trim().toLowerCase();
+    const aliasFilter = $("alias-filter").value;
+    const selectedOnly = $("selected-only").checked;
+    const group = selectedOnly ? undefined : aliasGroups.get(aliasFilter);
+    showAliasGroup(group);
+    const include = [];
+    const exclude = [];
+    let invalid = false;
+    for (const rule of $("rules").children) {
+      const field = rule.querySelector("input");
+      const message = rule.querySelector(".invalid-feedback");
+      field.classList.remove("is-invalid");
+      field.removeAttribute("aria-invalid");
+      message.textContent = "";
+      if (!field.value.trim()) continue;
+      try {
+        const pattern = new RegExp(field.value);
+        (rule.querySelector("select").value === "include" ? include : exclude).push(pattern);
+      } catch {
+        field.classList.add("is-invalid");
+        field.setAttribute("aria-invalid", "true");
+        message.textContent = "Invalid regular expression";
+        invalid = true;
+      }
+    }
+
+    let visible = 0;
+    for (const row of rows) {
+      const source = row.entry.source;
+      const matchesAlias = group ? Object.hasOwn(row.entry.aliases, group.source) :
+        aliasFilter === "all" || (Object.keys(source.aliases).length > 0) === (aliasFilter === "with");
+      const matchesText = [source.name, row.target, ...Object.keys(row.entry.aliases)]
+        .some((value) => value.toLowerCase().includes(term));
+      const matchesFilters = selectedOnly ? row.checked.checked :
+        matchesAlias && matchesText &&
+        (!include.length || include.some((regex) => regex.test(source.name))) &&
+        !exclude.some((regex) => regex.test(source.name));
+      const show = matchesFilters && !hiddenRows.has(source.name);
+      row.tableRow.classList.toggle("d-none", !show);
+      if (show) visible++;
+    }
+    $("filter-summary").textContent = `${visible} of ${rows.length} indices shown`;
+    $("restore-hidden").classList.toggle("d-none", !hiddenRows.size);
+    $("restore-hidden").textContent = `Restore hidden rows (${hiddenRows.size})`;
+    $("no-matches").classList.toggle("d-none", visible > 0);
+    $("select-empty").disabled = invalid || selectedOnly || visible === 0;
+    updateSelection();
+  }
+  let ruleId = 0;
+  $("add-rule").addEventListener("click", () => {
+    const row = node("div", "row g-2 align-items-start");
+    const mode = node("select", "form-select form-select-sm");
+    const id = ++ruleId;
+    mode.setAttribute("aria-label", `Regex rule ${id} action`);
+    mode.append(option("exclude", "Exclude"), option("include", "Include"));
+    const modeCell = node("div", "col-auto");
+    modeCell.append(mode);
+    const pattern = node("input", "form-control form-control-sm font-monospace");
+    pattern.type = "text";
+    pattern.spellcheck = false;
+    pattern.placeholder = String.raw`^dtl-nac-test-log-\d{4}\.\d{2}\.\d{2}$`;
+    pattern.setAttribute("aria-label", `Source index regex ${id}`);
+    pattern.setAttribute("aria-describedby", `content-rule-error-${id}`);
+    const feedback = node("div", "invalid-feedback");
+    feedback.id = `content-rule-error-${id}`;
+    const fieldCell = node("div", "col");
+    fieldCell.append(pattern, feedback);
+    const remove = node("button", "btn btn-outline-secondary btn-sm", "Remove");
+    remove.type = "button";
+    remove.setAttribute("aria-label", `Remove regex rule ${id}`);
+    const removeCell = node("div", "col-auto");
+    removeCell.append(remove);
+    row.append(modeCell, fieldCell, removeCell);
+    $("rules").append(row);
+    $("rules-panel").classList.remove("d-none");
+    mode.addEventListener("change", applyFilters);
+    pattern.addEventListener("input", applyFilters);
+    remove.addEventListener("click", () => {
+      row.remove();
+      $("rules-panel").classList.toggle("d-none", !$("rules").children.length);
+      $("add-rule").focus();
+      applyFilters();
+    });
+    pattern.focus();
+  });
+  async function get(url, options) {
+    const response = await fetch(url, options);
+    if (!response.ok) throw new Error(await response.text());
+    return response;
+  }
+  function reset() {
+    previewVersion++;
+    rows = [];
+    hiddenRows.clear();
+    aliasGroups.clear();
+    $("alias-options").replaceChildren();
+    $("rows").replaceChildren();
+    $("results").classList.add("d-none");
+    showError("");
+    updateSelection();
+  }
+  for (const id of ["source", "destination"]) {
+    $(id).addEventListener("change", () => {
+      fromRun = "";
+      $("prior")?.classList.add("d-none");
+      reset();
+    });
+  }
+
+  function renderRow(entry) {
+    const tableRow = document.createElement("tr");
+    const checked = node("input", "form-check-input");
+    checked.type = "checkbox";
+    checked.setAttribute("aria-label", `Copy ${entry.source.name}`);
+    const source = node("td", "");
+    source.append(node("div", "text-break", entry.source.name),
+      node("div", "small text-secondary", count(entry.source.docs)),
+      node("div", "small text-secondary text-break", aliasLabel(entry.aliases) ||
+        (Object.keys(entry.source.aliases).length ? "Alias outside the endpoint prefix" : "No alias")));
+    const targetCell = node("td", "");
+    const candidateNames = new Set(entry.candidates);
+    let target = entry.suggested || "";
+    const generationMatches = new Set(entry.generation_matches);
+    const targetName = node("span", "text-break");
+    const clearTarget = node("button", "btn btn-sm btn-ghost-secondary", "Clear");
+    clearTarget.type = "button";
+    clearTarget.setAttribute("aria-label", `Clear destination for ${entry.source.name}`);
+    const chosen = node("div", "d-flex flex-wrap gap-1 align-items-center");
+    chosen.append(targetName, clearTarget);
+    const status = node("div", "");
+    const targetAliases = node("div", "small text-secondary text-break");
+    const search = node("input", "form-control form-control-sm mt-1");
+    search.type = "search";
+    search.placeholder = "Search destination indices";
+    search.autocomplete = "off";
+    search.spellcheck = false;
+    search.setAttribute("aria-label", `Search destination indices for ${entry.source.name}`);
+    const choices = node("div", "list-group mt-1");
+    const choiceHint = node("div", "small text-secondary mt-1");
+    const allow = node("input", "form-check-input m-0 flex-shrink-0");
+    allow.type = "checkbox";
+    const allowLabel = node("label", "d-flex align-items-center gap-2 bg-warning-lt rounded small mt-1 mb-0 px-2 py-1 d-none");
+    allowLabel.append(allow, node("span", "", "Allow non-empty index"));
+    targetCell.append(chosen, status, targetAliases, allowLabel, search, choiceHint, choices);
+
+    const details = node("td", "");
+    const reason = node("div", "small text-secondary", entry.reason);
+    const splitToggle = node("button", "btn btn-sm btn-ghost-secondary", "Split options");
+    splitToggle.type = "button";
+    const splitOptions = node("div", "d-none mt-1");
+    const splitField = node("select", "form-select form-select-sm mb-1");
+    splitField.setAttribute("aria-label", `Split date field for ${entry.source.name}`);
+    splitField.append(option("", "No split"));
+    const parts = node("input", "form-control form-control-sm");
+    parts.type = "number";
+    parts.min = "2";
+    parts.max = "20";
+    parts.value = "5";
+    parts.setAttribute("aria-label", `Split parts for ${entry.source.name}`);
+    const routing = node("div", "small text-secondary mt-1");
+    splitOptions.append(splitField, parts, routing);
+    details.append(reason, splitToggle, splitOptions);
+    let loadedFields = false;
+    splitToggle.addEventListener("click", async () => {
+      splitOptions.classList.toggle("d-none");
+      if (splitOptions.classList.contains("d-none") || loadedFields) return;
+      splitToggle.disabled = true;
+      try {
+        const query = new URLSearchParams({ src_endpoint_id: $("source").value, resource: entry.source.name });
+        const info = await (await get(`${base}/wizard/mapping?${query}`)).json();
+        for (const field of info.split_fields) splitField.append(option(field.replaceAll("/", "."), field.replaceAll("/", ".")));
+        routing.textContent = info.routing_field ? `Join routing: ${info.routing_field}` : "";
+        loadedFields = true;
+      } catch (error) {
+        showError(error.message);
+      } finally {
+        splitToggle.disabled = false;
+      }
+    });
+
+    function targetFacts(destination) {
+      const { name, docs } = destination;
+      const facts = node("div", "d-flex flex-wrap align-items-center gap-2");
+      facts.append(node("span", `small ${docs === 0 ? "text-success" : "text-secondary"}`, count(docs)));
+      if (generationMatches.has(name)) {
+        facts.append(node("span", "badge bg-success-lt", name === entry.source.name ? "Exact index name" : "Matching generation"));
+      } else if (candidateNames.has(name)) {
+        facts.append(node("span", "badge bg-warning-lt", "Matching alias only"));
+      }
+      return facts;
+    }
+
+    function updateTarget() {
+      const current = destinations.get(target);
+      targetName.textContent = target;
+      chosen.classList.toggle("d-none", !current);
+      status.replaceChildren(...(current ? [targetFacts(current)] : []));
+      targetAliases.textContent = current ? aliasLabel(current.aliases) || "No alias" : "";
+      allowLabel.classList.toggle("d-none", !current || current.docs === 0);
+      reason.textContent = !current || target === entry.suggested ? entry.reason : "Manual selection";
+      checked.disabled = !current;
+    }
+    function renderChoices() {
+      const term = search.value.trim().toLowerCase();
+      const names = term ? [...destinations.keys()] : [...candidateNames];
+      const matches = names.filter((name) => name !== target && (!term || name.toLowerCase().includes(term)));
+      if (term) {
+        const rank = (name) => name.toLowerCase() === term ? 0 : candidateNames.has(name) ? 1 :
+          name.toLowerCase().startsWith(term) ? 2 : 3;
+        matches.sort((a, b) => rank(a) - rank(b));
+      }
+      const shown = matches.slice(0, 8);
+      choices.classList.toggle("d-none", !shown.length);
+      choiceHint.textContent = matches.length > shown.length ? `Showing ${shown.length} of ${matches.length}. Refine the search.` :
+        term ? (shown.length ? "" : "No other matching destination indices.") :
+        shown.length ? "Suggested destinations" : "";
+      choices.replaceChildren(...shown.map((name) => {
+        const destination = destinations.get(name);
+        const choice = node("button", "list-group-item list-group-item-action py-1 px-2 text-start");
+        choice.type = "button";
+        choice.append(node("span", "d-block small text-break", name),
+          targetFacts(destination),
+          node("span", "d-block small text-secondary text-break", aliasLabel(destination.aliases) || "No alias"));
+        choice.addEventListener("click", () => selectTarget(name));
+        return choice;
+      }));
+    }
+    function selectTarget(name) {
+      target = name;
+      search.value = "";
+      checked.checked = false;
+      allow.checked = false;
+      updateTarget();
+      renderChoices();
+      applyFilters();
+      search.focus();
+    }
+    const selectCell = node("td", "w-1");
+    selectCell.append(checked);
+    const actions = node("td", "w-1");
+    const hide = node("button", "btn btn-sm btn-icon btn-ghost-secondary");
+    hide.type = "button";
+    hide.title = "Hide row";
+    hide.setAttribute("aria-label", `Hide row for ${entry.source.name}`);
+    const hideIcon = node("i", "ti ti-eye-off");
+    hideIcon.setAttribute("aria-hidden", "true");
+    hide.append(hideIcon);
+    hide.addEventListener("click", () => {
+      hiddenRows.add(entry.source.name);
+      checked.checked = false;
+      applyFilters();
+    });
+    actions.append(hide);
+    tableRow.append(selectCell, source, targetCell, details, actions);
+    checked.addEventListener("change", applyFilters);
+    search.addEventListener("input", renderChoices);
+    clearTarget.addEventListener("click", () => selectTarget(""));
+    updateTarget();
+    renderChoices();
+    return {entry, tableRow, checked, get target() { return target; }, allow, splitField, parts};
+  }
+
+  $("endpoints").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    reset();
+    const version = previewVersion;
+    $("preview").disabled = true;
+    $("preview").textContent = "Comparing…";
+    try {
+      const response = await get(`${base}/wizard/content/preview?${new URLSearchParams(selection())}`);
+      const data = await response.json();
+      if (version !== previewVersion) return;
+      destinations = new Map(data.destinations.map((item) => [item.name, item]));
+      aliasGroups = new Map(data.alias_groups.map((group) => [`alias:${group.source}`, group]));
+      $("alias-options").replaceChildren(...Array.from(aliasGroups, ([value, group]) =>
+        option(value, `${group.source} (${group.source_members} → ${group.destination_members})`)));
+      rows = data.rows.map(renderRow);
+      $("rows").replaceChildren(...rows.map((row) => row.tableRow));
+      $("selected-only").checked = false;
+      $("results").classList.remove("d-none");
+      applyFilters();
+    } catch (error) {
+      if (version === previewVersion) showError(error.message);
+    } finally {
+      $("preview").disabled = false;
+      $("preview").textContent = "Compare indices";
+    }
+  });
+  $("filter").addEventListener("input", applyFilters);
+  $("alias-filter").addEventListener("change", applyFilters);
+  $("selected-only").addEventListener("change", applyFilters);
+  $("restore-hidden").addEventListener("click", () => {
+    hiddenRows.clear();
+    applyFilters();
+    $("filter").focus();
+  });
+  $("select-empty").addEventListener("click", () => {
+    const usages = new Map();
+    for (const row of rows) {
+      if (row.entry.suggested) usages.set(row.entry.suggested, (usages.get(row.entry.suggested) || 0) + 1);
+    }
+    for (const row of rows) {
+      if (row.tableRow.classList.contains("d-none")) continue;
+      if (row.target === row.entry.suggested && usages.get(row.entry.suggested) === 1
+          && destinations.get(row.target)?.docs === 0) row.checked.checked = true;
+    }
+    applyFilters();
+  });
+  $("clear").addEventListener("click", () => {
+    for (const row of rows) row.checked.checked = false;
+    applyFilters();
+  });
+  $("create").addEventListener("click", async () => {
+    showError("");
+    const selected = rows.filter((row) => row.checked.checked);
+    const items = [];
+    for (const row of selected) {
+      const destination = destinations.get(row.target);
+      if (!destination || (destination.docs !== 0 && !row.allow.checked)) {
+        showError(`Confirm the target for ${row.entry.source.name}.`);
+        return;
+      }
+      if (row.splitField.value && !row.parts.checkValidity()) {
+        row.parts.reportValidity();
+        return;
+      }
+      items.push({
+        source: row.entry.source.name, source_uuid: row.entry.source.uuid,
+        destination: destination.name, destination_uuid: destination.uuid,
+        allow_populated: row.allow.checked,
+        ...(row.splitField.value ? {split_field: row.splitField.value, split_parts: Number(row.parts.value)} : {}),
+      });
+    }
+    busy = true;
+    updateSelection();
+    try {
+      const response = await get(`${base}/wizard/content`, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({...selection(), rows: items, dry_run: $("dry-run").checked}),
+      });
+      window.location.assign(response.url);
+    } catch (error) {
+      showError(error.message);
+    } finally {
+      busy = false;
+      updateSelection();
+    }
+  });
+})();
+</script>
+{% endblock %}

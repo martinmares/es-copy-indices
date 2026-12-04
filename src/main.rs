@@ -409,6 +409,23 @@ async fn main() {
         let to_endpoint = get_endpoint(config.get_endpoints(), to)
             .unwrap_or_else(|| panic!("Missing endpoint '{}'", to));
 
+        if index.existing_index_copy().is_some() {
+            if from_endpoint.has_backup_dir() || to_endpoint.has_backup_dir() {
+                panic!("Content-only copy requires two Elasticsearch endpoints");
+            }
+            let source = utils::create_es_client(config.get_endpoints(), from)
+                .await
+                .expect("Create source Elasticsearch client failed");
+            let destination = utils::create_es_client(config.get_endpoints(), to)
+                .await
+                .expect("Create destination Elasticsearch client failed");
+            if let Err(err) = source.copy_into_existing(&destination, index).await {
+                error!("Content-only copy failed: {err}");
+                std::process::exit(1);
+            }
+            continue;
+        }
+
         let from_backup = from_endpoint.has_backup_dir();
         let to_backup = to_endpoint.has_backup_dir();
 

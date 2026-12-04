@@ -40,6 +40,9 @@ use tracing::{info, warn};
 use walkdir::WalkDir;
 use zip::write::FileOptions;
 
+#[path = "server_content.rs"]
+mod server_content;
+
 const DEFAULT_STAGE_NAME: &str = "copy";
 const SPLIT_SUFFIX: &str = "split";
 const MAX_TAIL_LINES: usize = 200;
@@ -344,6 +347,7 @@ struct WizardItemSnapshot {
 #[serde(rename_all = "snake_case")]
 enum RunMode {
     Copy,
+    Content,
     Backup,
     Restore,
 }
@@ -358,6 +362,7 @@ impl RunMode {
     fn as_str(&self) -> &'static str {
         match self {
             RunMode::Copy => "copy",
+            RunMode::Content => "content",
             RunMode::Backup => "backup",
             RunMode::Restore => "restore",
         }
@@ -580,6 +585,8 @@ struct InputIndex {
     use_from_suffix: bool,
     split: Option<SplitConfig>,
     custom: Option<InputCustom>,
+    #[serde(skip)]
+    existing_index_copy: Option<crate::conf::ExistingIndexCopy>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -692,6 +699,8 @@ struct OutputIndex {
     aliases: Vec<OutputAlias>,
     #[serde(skip_serializing_if = "Option::is_none")]
     custom: Option<OutputCustom>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    existing_index_copy: Option<crate::conf::ExistingIndexCopy>,
 }
 
 #[derive(Serialize)]
@@ -1172,6 +1181,11 @@ pub async fn run() {
     let editor_routes = Router::new()
         .route("/runs", post(create_run))
         .route("/runs/wizard", post(create_run_wizard))
+        .route(
+            "/wizard/content",
+            get(server_content::view).post(server_content::create),
+        )
+        .route("/wizard/content/preview", get(server_content::preview))
         .route("/runs/{run_id}/retry-failed", post(retry_failed))
         .route("/runs/{run_id}/stop", post(stop_run))
         .route("/runs/{run_id}/stages/{stage_id}/start", post(start_stage))
@@ -1501,6 +1515,7 @@ fn input_index_from_backup_metadata(
         use_from_suffix: false,
         split: None,
         custom: None,
+        existing_index_copy: None,
     }
 }
 
@@ -1898,6 +1913,7 @@ async fn create_run(
     };
 
     match run_mode {
+        RunMode::Content => unreachable!("content-only runs use the content wizard"),
         RunMode::Copy => {
             if !tenants_overlap(&template, &src_endpoint)
                 || !tenants_overlap(&template, &dst_endpoint)
@@ -2325,6 +2341,7 @@ async fn create_run_wizard(
             use_from_suffix: false,
             split,
             custom: None,
+            existing_index_copy: None,
         };
         let alias_members = if write_existing {
             None
@@ -4927,6 +4944,16 @@ async fn create_run_state_with_filter(
         run_mode.clone(),
     )
     .await?;
+    if run_mode == RunMode::Content {
+        let mut job_ids = HashSet::new();
+        if stages
+            .iter()
+            .flat_map(|stage| &stage.jobs)
+            .any(|job| !job_ids.insert(slugify(&job.name)))
+        {
+            return Err("Selected indices and splits produce duplicate job IDs".into());
+        }
+    }
     create_run_state_from_stages(
         state,
         stages,
@@ -5482,6 +5509,22 @@ fn load_main_config(path: &PathBuf) -> MainConfigBundle {
                     endpoint.name, path
                 );
             }
+            let absolute_file = |file: &mut Option<String>| {
+                if let Some(value) = file {
+                    *value =
+                        endpoint_auth::absolute_server_file(path, value).unwrap_or_else(|err| {
+                            panic!(
+                                "Invalid auth for endpoint {:?} in {path:?}: {err}",
+                                endpoint.name
+                            )
+                        });
+                }
+            };
+            absolute_file(&mut endpoint.auth_file);
+            if let Some(auth_config) = &mut endpoint.auth {
+                absolute_file(&mut auth_config.username_file);
+                absolute_file(&mut auth_config.password_file);
+            }
             let auth =
                 endpoint_auth::resolve(endpoint.auth.as_ref(), endpoint.auth_file.as_deref(), path)
                     .unwrap_or_else(|err| {
@@ -5490,21 +5533,6 @@ fn load_main_config(path: &PathBuf) -> MainConfigBundle {
                             endpoint.name
                         )
                     });
-            let absolute_file = |file: &mut Option<String>| {
-                if let Some(value) = file {
-                    *value = endpoint_auth::absolute_file(path, value).unwrap_or_else(|err| {
-                        panic!(
-                            "Invalid auth for endpoint {:?} in {path:?}: {err}",
-                            endpoint.name
-                        )
-                    });
-                }
-            };
-            absolute_file(&mut endpoint.auth_file);
-            if let Some(auth_config) = &mut endpoint.auth {
-                absolute_file(&mut auth_config.username_file);
-                absolute_file(&mut auth_config.password_file);
-            }
             EndpointConfig {
                 id: if id.is_empty() {
                     format!("endpoint-{}", idx + 1)
@@ -5828,10 +5856,26 @@ async fn plan_stages_filtered(
             }
         }
         if let Some(split) = &index.split {
-            if matches!(run_mode, RunMode::Copy | RunMode::Backup) {
+            if matches!(run_mode, RunMode::Copy | RunMode::Content | RunMode::Backup) {
                 let stage_name = format!("{}-{}", DEFAULT_STAGE_NAME, index.name);
                 let date_ranges =
                     generate_date_intervals(state, src_endpoint, index, split).await?;
+                if date_ranges.is_empty() && index.existing_index_copy.is_some() {
+                    let mut unsplit = index.clone();
+                    unsplit.split = None;
+                    push_job(
+                        stage_name.clone(),
+                        JobPlan {
+                            name: stage_name,
+                            index: unsplit,
+                            date_from: None,
+                            date_to: None,
+                            leftover: false,
+                            split_doc_count: None,
+                        },
+                    );
+                    continue;
+                }
                 let mut leftover = index.clone();
                 leftover.split = Some(split.clone());
                 push_job(
@@ -6006,6 +6050,14 @@ async fn generate_date_intervals(
         .into_iter()
         .map(|(_, v)| v)
         .collect::<Vec<_>>();
+
+    if index.existing_index_copy.is_some() {
+        ordered_values.retain(Option::is_some);
+        ordered_values.dedup();
+        if ordered_values.is_empty() {
+            return Ok(Vec::new());
+        }
+    }
 
     ordered_values.insert(0, None);
     ordered_values.push(None);
@@ -6478,6 +6530,7 @@ fn build_output_config(
         } else {
             None
         },
+        existing_index_copy: job.index.existing_index_copy.clone(),
     };
 
     let audit = if state.audit {

@@ -184,6 +184,9 @@
       </div>
       <div class="col-auto">
         <div class="btn-list">
+          {% if run.run_mode.as_str() == "copy" && !run.dry_run %}
+            <a class="btn btn-outline-primary" href="{{ base_path }}/wizard/content?from_run={{ run.id }}" data-min-role="editor">Copy content</a>
+          {% endif %}
           <a class="btn btn-outline-secondary" href="{{ base_path }}/runs/{{ run.id }}/export" data-min-role="admin">Export</a>
           <button class="btn btn-outline-warning" type="button" id="retryFailedBtn" data-min-role="editor">Retry Failed</button>
           <button class="btn btn-outline-primary" type="button" id="editConfigsBtn" data-min-role="admin" {% if !run.can_edit_configs %}disabled{% endif %}>
@@ -214,6 +217,8 @@
           <span class="badge bg-teal text-white">backup</span>
         {% elif run.run_mode.as_str() == "restore" %}
           <span class="badge bg-indigo text-white">restore</span>
+        {% elif run.run_mode.as_str() == "content" %}
+          <span class="badge bg-blue text-white">content only</span>
         {% endif %}
       </div>
       <div class="text-secondary mt-1">template {{ run.template.name }}</div>
